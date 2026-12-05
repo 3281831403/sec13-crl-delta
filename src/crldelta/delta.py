@@ -8,34 +8,41 @@ POLICIES = ("strict", "relaxed")
 DEFAULT_POLICY = "strict"
 REASONS = ("keyCompromise", "superseded", "removeFromCRL")
 BASE_REASONS = ("keyCompromise", "superseded")
+REMOVE = "removeFromCRL"
 HEX = frozenset("0123456789abcdef")
-MAX_ISSUER = 64
 MAX_SERIAL = 40
 MAX_ENTRIES = 200
 MAX_NUMBER = 10**6
 
 
-def _text(value, limit, low=1):
-    if not isinstance(value, str) or not value.isascii():
+def _text(value, limit=None):
+    """A non-empty printable ASCII identifier."""
+    if not isinstance(value, str) or not value:
         raise ValueError(ERROR)
-    if not low <= len(value) <= limit:
+    if not all(0x20 <= ord(char) <= 0x7E for char in value):
+        raise ValueError(ERROR)
+    if limit is not None and len(value) > limit:
         raise ValueError(ERROR)
     return value
 
 
-def _count(value, low, high):
+def _count(value, low, high=None):
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValueError(ERROR)
-    if not low <= value <= high:
+    if value < low:
+        raise ValueError(ERROR)
+    if high is not None and value > high:
         raise ValueError(ERROR)
     return value
 
 
 def _serial(value):
+    """Validate a serial and return its canonical form."""
     text = _text(value, MAX_SERIAL)
     if any(char not in HEX for char in text):
         raise ValueError(ERROR)
-    return text
+    normalized = text.lstrip("0")
+    return normalized if normalized else "0"
 
 
 def profile(policy=DEFAULT_POLICY):
@@ -55,7 +62,7 @@ def profile(policy=DEFAULT_POLICY):
 def _entries(raw, allowed, this_update):
     if not isinstance(raw, list) or len(raw) > MAX_ENTRIES:
         raise ValueError(ERROR)
-    seen = {}
+    entries = {}
     for item in raw:
         if not isinstance(item, dict) or set(item) != {
             "serial",
@@ -64,12 +71,16 @@ def _entries(raw, allowed, this_update):
         }:
             raise ValueError(ERROR)
         serial = _serial(item["serial"])
-        reason = _text(item["reason"], 32)
-        if reason not in allowed:
+        reason = item["reason"]
+        if not isinstance(reason, str) or reason not in allowed:
             raise ValueError(ERROR)
-        date = _count(item["revocation_date"], 0, 10**10)
-        seen[serial] = {"reason": reason, "revocation_date": date}
-    return seen
+        date = _count(item["revocation_date"], 0)
+        if date > this_update:
+            raise ValueError(ERROR)
+        if serial in entries:
+            raise ValueError(ERROR)
+        entries[serial] = {"reason": reason, "revocation_date": date}
+    return entries
 
 
 def parse_crl(document):
@@ -84,11 +95,13 @@ def parse_crl(document):
         "entries",
     }:
         raise ValueError(ERROR)
-    issuer = _text(document["issuer"], MAX_ISSUER)
+    issuer = _text(document["issuer"])
     crl_number = _count(document["crl_number"], 0, MAX_NUMBER)
-    this_update = _count(document["this_update"], 0, 10**10)
-    next_update = _count(document["next_update"], 0, 10**10)
-    entries = _entries(document["entries"], REASONS, this_update)
+    this_update = _count(document["this_update"], 1)
+    next_update = _count(document["next_update"], 1)
+    if next_update <= this_update:
+        raise ValueError(ERROR)
+    entries = _entries(document["entries"], BASE_REASONS, this_update)
     return {
         "state": "base",
         "stage": "base",
@@ -98,7 +111,6 @@ def parse_crl(document):
         "this_update": this_update,
         "next_update": next_update,
         "base_next": next_update,
-        "base_number": 0,
         "entries": entries,
         "removed": [],
     }
@@ -119,11 +131,11 @@ def parse_delta(state, document):
         "entries",
     }:
         raise ValueError(ERROR)
-    issuer = _text(document["issuer"], MAX_ISSUER)
+    issuer = _text(document["issuer"])
     crl_number = _count(document["crl_number"], 0, MAX_NUMBER)
     base_number = _count(document["base_number"], 0, MAX_NUMBER)
-    this_update = _count(document["this_update"], 0, 10**10)
-    next_update = _count(document["next_update"], 0, 10**10)
+    this_update = _count(document["this_update"], 1)
+    next_update = _count(document["next_update"], 1)
     if next_update <= this_update:
         raise ValueError(ERROR)
     entries = _entries(document["entries"], REASONS, this_update)
@@ -147,16 +159,20 @@ def merge(state):
     if state.get("state") != "delta":
         return state
     delta = state["delta"]
-    if delta["base_number"] > state["crl_number"]:
+    if delta["issuer"] != state["issuer"]:
         raise ValueError(ERROR)
-    if delta["crl_number"] < state["crl_number"]:
+    if delta["base_number"] != state["crl_number"]:
+        raise ValueError(ERROR)
+    if delta["crl_number"] <= state["crl_number"]:
+        raise ValueError(ERROR)
+    if delta["this_update"] < state["this_update"]:
         raise ValueError(ERROR)
     entries = dict(state["entries"])
     removed = list(state["removed"])
     for serial, entry in delta["entries"].items():
-        if entry["reason"] == "removeFromCRL":
+        if entry["reason"] == REMOVE:
+            entries.pop(serial, None)
             removed.append(serial)
-            entries[serial] = dict(entry)
         else:
             entries[serial] = {
                 "reason": entry["reason"],
@@ -180,7 +196,7 @@ def scope(state, policy=DEFAULT_POLICY, now=0):
         return state
     if policy not in POLICIES:
         raise ValueError(ERROR)
-    now = _count(now, 0, 10**10)
+    now = _count(now, 0)
     if not state["this_update"] <= now <= state["next_update"]:
         raise ValueError(ERROR)
     if policy == "strict" and now > state["base_next"]:
@@ -249,7 +265,10 @@ def run_validation(base_document, delta_document, serial, policy=DEFAULT_POLICY,
         scoped = scope(merged, policy, now)
     except ValueError:
         return _reject("scope", "out_of_scope")
-    verdict = lookup(scoped, serial)
+    try:
+        verdict = lookup(scoped, serial)
+    except ValueError:
+        return _reject("verdict", "malformed_serial")
     return {
         "state": "verdict",
         "stage": "verdict",
